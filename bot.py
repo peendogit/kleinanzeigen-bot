@@ -41,6 +41,12 @@ PODRAZUMIJEVANO = {
     "posljednji_broj": "0",
     "blok_upozorenje": "0",
     "inicijalizovane": "[]",
+    "samo_ponude": "1",
+    "blokirane": json.dumps([
+        "ankauf", "kaufe", "wir kaufen", "kaufen ihr", "kaufen dein", "kaufen alle",
+        "suche", "gesucht", "gesuch", "alle marken", "jeden zustand", "sofort bar",
+        "bargeld", "zahle", "abholung kostenlos",
+    ], ensure_ascii=False),
 }
 MAX_PORUKA_PO_SKENU = 25
 
@@ -161,11 +167,34 @@ def posalji_oglas(con, o):
 
 # ---------------------------------------------------------------- Kleinanzeigen
 
-def url_pretrage(rijec, max_cijena, strana=1):
+def url_pretrage(rijec, max_cijena, strana=1, samo_ponude=True):
     kw = urllib.parse.quote(rijec.strip().lower().replace(" ", "-"))
+    tip = "anzeige:angebote/" if samo_ponude else ""
     cijena = f"preis::{max_cijena}/" if max_cijena else ""
     seite = f"seite:{strana}/" if strana > 1 else ""
-    return f"https://www.kleinanzeigen.de/s-autos/{cijena}{seite}{kw}/k0c216"
+    return f"https://www.kleinanzeigen.de/s-autos/{tip}{cijena}{seite}{kw}/k0c216"
+
+
+def pretrazi(con, rijec, max_c, strana=1):
+    """Pretraga samo ponuda (bez 'Gesuche'). Ako taj filter ne radi, ide bez njega."""
+    samo = uzmi(con, "samo_ponude") == "1"
+    status, html_tekst = preuzmi(url_pretrage(rijec, max_c, strana, samo))
+    if samo and not izgleda_blokirano(status, html_tekst) and not parsiraj(html_tekst):
+        status2, html2 = preuzmi(url_pretrage(rijec, max_c, strana, False))
+        if not izgleda_blokirano(status2, html2) and parsiraj(html2):
+            print("Filter 'samo ponude' ne radi na Kleinanzeigen, isključujem ga.")
+            postavi(con, "samo_ponude", "0")
+            return status2, html2
+    return status, html_tekst
+
+
+def je_otkupljivac(con, o):
+    """Vraća riječ zbog koje je oglas prepoznat kao otkup ('Ankauf', 'Kaufe'...), ili ''."""
+    tekst = f" {o['naslov']} {o['opis']} ".lower()
+    for r in json.loads(uzmi(con, "blokirane")):
+        if re.search(r"(?<![a-zäöüß])" + re.escape(r.lower()), tekst):
+            return r
+    return ""
 
 
 _sesija = None
@@ -192,10 +221,27 @@ def preuzmi(url):
 def cijena_broj(tekst):
     if not tekst:
         return None
-    m = re.search(r"(\d{1,3}(?:\.\d{3})+|\d+)\s*€", tekst)
+    m = re.search(r"(\d{1,3}(?:\.\d{3})+|\d+)(?:,\d{2})?\s*€", tekst) or \
+        re.search(r"€\s*(\d{1,3}(?:\.\d{3})+|\d+)", tekst)
     if not m:
         return None
     return int(m.group(1).replace(".", ""))
+
+
+def nadji_cijenu(art):
+    """Traži cijenu: prvo elementi sa 'price' u klasi, pa bilo koji kratki tekst sa €."""
+    kandidati = art.select("[class*='price']") + art.select("p, span, strong, div")
+    for el in kandidati:
+        t = el.get_text(" ", strip=True)
+        if not t or len(t) > 40:
+            continue
+        if re.search(r"\d\s*€|€\s*\d", t):
+            return re.sub(r"\s+", " ", t)
+    for el in art.select("[class*='price']"):
+        t = el.get_text(" ", strip=True)
+        if t and len(t) <= 40 and re.search(r"\bVB\b|verschenken", t):
+            return t
+    return ""
 
 
 def nadji_godiste(tekstovi):
@@ -229,8 +275,7 @@ def parsiraj(html_tekst):
             " ".join(roditelj.get("class", [])) if roditelj is not None and roditelj.name == "li" else "")
         topad = ("topad" in klase.lower()) or bool(art.select_one("[class*='topad']"))
 
-        el = art.select_one("[class*='price']")
-        cijena_tekst = el.get_text(" ", strip=True) if el else ""
+        cijena_tekst = nadji_cijenu(art)
 
         el = art.select_one(".aditem-main--top--left")
         mjesto = el.get_text(" ", strip=True) if el else ""
@@ -305,7 +350,7 @@ def skeniraj(con, rucno=False):
             time.sleep(random.uniform(4, 10))
         prva_put = rijec not in inicijalizovane
         for strana in (1, 2):
-            status, html_tekst = preuzmi(url_pretrage(rijec, max_c, strana))
+            status, html_tekst = pretrazi(con, rijec, max_c, strana)
             if izgleda_blokirano(status, html_tekst):
                 print(f"[{rijec}] strana {strana}: blokirano / greška (status {status})")
                 if strana == 1:
@@ -325,6 +370,8 @@ def skeniraj(con, rucno=False):
                 if o["topad"] and not je_svjez(o["datum"]):
                     continue
                 if not je_svjez(o["datum"]):
+                    continue
+                if je_otkupljivac(con, o):
                     continue
                 if o["cijena"] is not None and o["cijena"] > max_c:
                     continue
@@ -377,6 +424,9 @@ POMOC = """<b>Komande</b>
 /rijeci - spisak riječi za pretragu
 /dodaj totalschaden - dodaj riječ
 /obrisi defekt - obriši riječ
+/blokirane - riječi za otkupljivače (preskaču se)
+/blokiraj export - dodaj riječ za preskakanje
+/odblokiraj suche - ukloni riječ
 /pauza - privremeno ugasi obavještenja
 /nastavi - ponovo upali obavještenja
 /skeniraj - pretraži odmah"""
@@ -387,6 +437,7 @@ def status_tekst(con):
             f"💶 Cijena do: {uzmi(con, 'max_cijena')} €\n"
             f"📅 Godište od: {uzmi(con, 'min_godiste')}\n"
             f"🔎 Riječi: {', '.join(rijeci(con))}\n"
+            f"🚫 Preskače otkup: {', '.join(json.loads(uzmi(con, 'blokirane')))}\n"
             f"🔔 Obavještenja: {'PAUZIRANA' if uzmi(con, 'pauza') == '1' else 'uključena'}\n"
             f"🕒 Zadnje skeniranje: {uzmi(con, 'posljednje_skeniranje') or 'još nije'} "
             f"(novih: {uzmi(con, 'posljednji_broj')})\n"
@@ -439,6 +490,22 @@ def obradi(con, chat_id, tekst):
                 postavi(con, "rijeci", json.dumps(lista, ensure_ascii=False))
             posalji(con, f"✅ Dodano: {escape(r)}\nPrvo skeniranje te riječi samo pamti postojeće oglase, "
                          f"a javljaju se novi od tada.")
+    elif kom == "/blokirane":
+        posalji(con, "🚫 Oglasi sa ovim riječima se preskaču:\n" + ", ".join(json.loads(uzmi(con, "blokirane"))))
+    elif kom == "/blokiraj":
+        r = arg.lower()
+        if not r:
+            posalji(con, "Napiši riječ, npr. <code>/blokiraj export</code>")
+        else:
+            lista = json.loads(uzmi(con, "blokirane"))
+            if r not in lista:
+                lista.append(r)
+                postavi(con, "blokirane", json.dumps(lista, ensure_ascii=False))
+            posalji(con, f"✅ Preskačem oglase sa: {escape(r)}")
+    elif kom == "/odblokiraj":
+        lista = [x for x in json.loads(uzmi(con, "blokirane")) if x != arg.lower()]
+        postavi(con, "blokirane", json.dumps(lista, ensure_ascii=False))
+        posalji(con, "✅ Preskače: " + ", ".join(lista))
     elif kom == "/obrisi":
         lista = [x for x in rijeci(con) if x != arg.lower()]
         postavi(con, "rijeci", json.dumps(lista, ensure_ascii=False))
@@ -482,17 +549,18 @@ def komande(con):
 
 def test(con):
     rijec = sys.argv[2] if len(sys.argv) > 2 else "unfall"
-    url = url_pretrage(rijec, int(uzmi(con, "max_cijena")))
-    print("URL:", url)
-    status, html_tekst = preuzmi(url)
+    status, html_tekst = pretrazi(con, rijec, int(uzmi(con, "max_cijena")))
+    print("URL:", url_pretrage(rijec, int(uzmi(con, "max_cijena")), 1, uzmi(con, "samo_ponude") == "1"))
     print("Status:", status, "| veličina:", len(html_tekst))
+    (BASE / "zadnja_stranica.html").write_text(html_tekst, encoding="utf-8")
     if izgleda_blokirano(status, html_tekst):
         print("❌ Izgleda da je server blokiran.")
         return
     oglasi = parsiraj(html_tekst)
     print(f"Pronađeno oglasa: {len(oglasi)}\n")
     for o in oglasi[:10]:
-        print(f"- {o['naslov'][:60]}")
+        otk = je_otkupljivac(con, o)
+        print(f"- {o['naslov'][:60]}" + (f"   [OTKUP: {otk} - preskače se]" if otk else ""))
         print(f"  {o['cijena_tekst']} | EZ {o['godiste']} | {o['km']} | {o['mjesto']} | {o['datum']}"
               f"{' | TOPAD' if o['topad'] else ''}")
         print(f"  slika: {'da' if o['slika'] else 'NE'} | {o['url'][:80]}")
