@@ -4,7 +4,7 @@ set -e
 cd "$(dirname "$0")"
 DIR="$(pwd)"
 echo "== Python okruženje =="
-python3 -m venv venv 2>/dev/null || { apt-get update -qq && apt-get install -y -qq python3-venv && python3 -m venv venv; }
+python3 -m venv venv 2>/dev/null || { rm -rf venv; apt-get update -qq && apt-get install -y -qq python3-venv && python3 -m venv venv; }
 venv/bin/pip install -q --upgrade pip
 venv/bin/pip install -q -r requirements.txt
 [ -f .env ] || cp .env.example .env
