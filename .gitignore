@@ -1,0 +1,7 @@
+venv/
+.env
+bot.db
+*.lock
+log.txt
+zadnja_stranica.html
+__pycache__/
