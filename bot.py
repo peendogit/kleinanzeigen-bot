@@ -137,7 +137,19 @@ def posalji_oglas(con, o):
     chat = uzmi(con, "chat_id")
     if not chat:
         return
-    redovi = [f"🚗 <b>{escape(o['naslov'])}</b>"]
+    d = o.get("detalji") or {}
+    vozilo = " ".join(x for x in (d.get("marka", ""), d.get("model", "")) if x and x.lower() != "weitere")
+    m = re.search(r"(19|20)\d{2}", d.get("ez", ""))
+    godina = m.group(0) if m else (str(o["godiste"]) if o["godiste"] else "")
+    if vozilo:
+        zaglavlje = vozilo + (f" · {godina}" if godina else "")
+        redovi = [f"🚗 <b>{escape(zaglavlje)}</b>", f"<i>{escape(o['naslov'])}</i>"]
+    else:
+        redovi = [f"🚗 <b>{escape(o['naslov'] or 'Novo udareno vozilo')}</b>"]
+    if d.get("km") and not o["km"]:
+        o["km"] = d["km"]
+    if d.get("gorivo") or d.get("snaga"):
+        redovi.append("⛽ " + " · ".join(escape(x) for x in (d.get("gorivo", ""), d.get("snaga", "")) if x))
     redovi.append(f"💶 {escape(o['cijena_tekst'] or 'cijena nije navedena')}")
     detalji = []
     if o["godiste"]:
@@ -265,7 +277,9 @@ def parsiraj(html_tekst):
         ad_id = art.get("data-adid", "").strip()
         if not ad_id:
             continue
-        link = art.select_one("h2 a, a.ellipsis, a[href*='/s-anzeige/']")
+        link = art.select_one("h2 a") or art.select_one("a.ellipsis")
+        if link is None or not link.get_text(strip=True):
+            link = next((a for a in art.select("a[href*='/s-anzeige/']") if a.get_text(strip=True)), link)
         naslov = link.get_text(" ", strip=True) if link else ""
         href = art.get("data-href") or (link.get("href") if link else "") or ""
         url = href if href.startswith("http") else "https://www.kleinanzeigen.de" + href
@@ -305,6 +319,8 @@ def parsiraj(html_tekst):
         km = next((t for t in tagovi if re.search(r"\d\s*km\b", t, re.I)), "")
         godiste = nadji_godiste(tagovi + [art.get_text(" ", strip=True)])
 
+        if not naslov:
+            naslov = naslov_iz_linka(href)
         oglasi.append({
             "id": ad_id, "naslov": naslov, "url": url, "topad": topad,
             "cijena_tekst": cijena_tekst, "cijena": cijena_broj(cijena_tekst),
@@ -312,6 +328,39 @@ def parsiraj(html_tekst):
             "km": km, "godiste": godiste,
         })
     return oglasi
+
+
+def naslov_iz_linka(href):
+    """/s-anzeige/bmw-320d-unfall/123-216-1 -> 'Bmw 320d Unfall'"""
+    m = re.search(r"/s-anzeige/([^/]+)/", href or "")
+    return m.group(1).replace("-", " ").title() if m else ""
+
+
+def detalji_oglasa(url):
+    """Otvara oglas i čita Marke, Modell, EZ i km. Vraća dict (može biti prazan)."""
+    status, html_tekst = preuzmi(url)
+    if status != 200 or not html_tekst:
+        return {}
+    soup = BeautifulSoup(html_tekst, "html.parser")
+    polja = {}
+    for li in soup.select("li.addetailslist--detail, #viewad-details li"):
+        val_el = li.select_one(".addetailslist--detail--value, span")
+        if not val_el:
+            continue
+        vrijednost = val_el.get_text(" ", strip=True)
+        oznaka = li.get_text(" ", strip=True).replace(vrijednost, "").strip(" :")
+        if oznaka and vrijednost:
+            polja[oznaka.lower()] = vrijednost
+    rez = {}
+    for kljuc, oznake in (("marka", ["marke"]), ("model", ["modell"]),
+                          ("ez", ["erstzulassung", "erstzulassungsjahr"]),
+                          ("km", ["kilometerstand"]), ("gorivo", ["kraftstoffart"]),
+                          ("snaga", ["leistung"])):
+        for o in oznake:
+            if o in polja:
+                rez[kljuc] = polja[o]
+                break
+    return rez
 
 
 def je_svjez(datum):
@@ -392,6 +441,8 @@ def skeniraj(con, rucno=False):
     novih_ukupno = len(za_slanje)
     if uzmi(con, "pauza") != "1" or rucno:
         for o in za_slanje[:MAX_PORUKA_PO_SKENU]:
+            o["detalji"] = detalji_oglasa(o["url"])
+            time.sleep(random.uniform(2, 4))
             posalji_oglas(con, o)
             poslano += 1
             time.sleep(1.2)
@@ -564,6 +615,8 @@ def test(con):
         print(f"  {o['cijena_tekst']} | EZ {o['godiste']} | {o['km']} | {o['mjesto']} | {o['datum']}"
               f"{' | TOPAD' if o['topad'] else ''}")
         print(f"  slika: {'da' if o['slika'] else 'NE'} | {o['url'][:80]}")
+    if oglasi:
+        print("\nDetalji prvog oglasa:", detalji_oglasa(oglasi[0]["url"]) or "nisu pronađeni")
     if not oglasi:
         (BASE / "zadnja_stranica.html").write_text(html_tekst, encoding="utf-8")
         print("Nema oglasa. Stranica sačuvana u zadnja_stranica.html za provjeru.")
